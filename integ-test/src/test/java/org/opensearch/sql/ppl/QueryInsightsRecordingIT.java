@@ -5,6 +5,7 @@
 
 package org.opensearch.sql.ppl;
 
+import static org.opensearch.sql.legacy.TestUtils.getResponseBody;
 import static org.opensearch.sql.plugin.rest.RestPPLQueryAction.QUERY_API_ENDPOINT;
 import static org.opensearch.sql.util.QueryInsightsRecords.PPL_ENABLED;
 import static org.opensearch.sql.util.QueryInsightsRecords.childSearchCountOf;
@@ -16,6 +17,7 @@ import static org.opensearch.sql.util.QueryInsightsRecords.pplRecordFor;
 import static org.opensearch.sql.util.QueryInsightsRecords.readsIndex;
 import static org.opensearch.sql.util.QueryInsightsRecords.stringsOf;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +35,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 import org.opensearch.client.Request;
 import org.opensearch.client.RequestOptions;
+import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
 import org.opensearch.sql.plugin.transport.PPLQueryAction;
 import org.opensearch.sql.util.QueryInsightsRecords;
@@ -182,17 +185,71 @@ public class QueryInsightsRecordingIT extends PPLIntegTestCase {
   }
 
   @Test
-  public void asyncSubmissionIsNotRecorded() throws Exception {
+  public void asyncQueryThatEndsWithinItsWaitIsRecorded() throws Exception {
     indexWithDocs("qi_it_async");
-    Request request = new Request("POST", QUERY_API_ENDPOINT);
-    request.setJsonEntity(
-        "{\"query\": \"source=qi_it_async | fields v\", \"wait_for_completion_timeout\": \"30s\"}");
-    client().performRequest(request);
+    JSONObject response = submitAsync("source=qi_it_async | where v > 1 | fields v", "30s");
+    assertFalse("answered with its rows, not a job to poll", response.has("id"));
 
-    // The query outlives its task on this route, so a record built when the task ends would carry
-    // near-zero latency; the route is left out of Top N.
-    awaitBarrier();
-    assertNoPplRecord("qi_it_async");
+    JSONObject record = awaitPplRecord("qi_it_async");
+    assertFalse(record.getBoolean("failed"));
+    assertEquals(Set.of("qi_it_async"), indicesOf(record));
+    assertFalse("no searches listed", childSearchesOf(record).isEmpty());
+    assertTrue(measurement(record, "cpu") > 0);
+  }
+
+  @Test
+  public void asyncQueryStillRunningWhenItAnswersIsRecordedWhenItsJobEnds() throws Exception {
+    // Scanned ten documents per search, so the job runs on well after it answers.
+    String index = "qi_it_async_running";
+    AsyncPPLTestHelpers.createIndex(client(), index, 10_000);
+    JSONObject job = submitAsync(streamstatsOn(index), "0");
+    long answeredAt = System.nanoTime();
+    assertEquals("RUNNING", job.getString("status"));
+    String id = job.getString("id");
+
+    long lastSeenRunningAt = answeredAt;
+    long deadline = answeredAt + TimeUnit.SECONDS.toNanos(60);
+    while (isRunning(job)) {
+      assertTrue("job still running after 60s: " + job, System.nanoTime() < deadline);
+      Thread.sleep(100);
+      long polledAt = System.nanoTime();
+      job = new JSONObject(AsyncPPLTestHelpers.getAsyncQuery(client(), id));
+      if (isRunning(job)) {
+        lastSeenRunningAt = polledAt;
+      }
+    }
+    assertEquals("SUCCEEDED", job.getString("status"));
+    long seenRunningMillis = TimeUnit.NANOSECONDS.toMillis(lastSeenRunningAt - answeredAt);
+    assertTrue("no poll saw the job running; index more documents", seenRunningMillis > 0);
+
+    JSONObject record = awaitPplRecord(index);
+    assertFalse(record.getBoolean("failed"));
+    // Its searches after the answer are in its record too: every search on its index.
+    assertEquals(searchesOn(index), childSearchCountOf(record));
+    // From its submission to its job's end, not to the RUNNING answer.
+    assertTrue(
+        "latency " + measurement(record, "latency") + " ms, running for " + seenRunningMillis,
+        measurement(record, "latency") >= seenRunningMillis);
+    assertTrue(measurement(record, "cpu") > 0);
+  }
+
+  @Test
+  public void asyncJobThatFailsAfterItAnswersIsRecordedAsFailed() throws Exception {
+    String index = "qi_it_async_failed";
+    AsyncPPLTestHelpers.createIndex(client(), index, 1_000);
+    // Overflows only once the scan is done, so the job fails after it answered.
+    JSONObject job =
+        submitAsync(
+            streamstatsOn(index) + " | eval bad = 9223372036854775807 + total | fields bad", "0");
+    assertEquals("RUNNING", job.getString("status"));
+    assertEquals(
+        "FAILED",
+        AsyncPPLTestHelpers.pollUntilTerminal(client(), job.getString("id"), 60_000)
+            .getString("status"));
+
+    JSONObject record = awaitPplRecord(index);
+    assertTrue(record.getBoolean("failed"));
+    assertEquals(searchesOn(index), childSearchCountOf(record));
   }
 
   @Test
@@ -355,6 +412,37 @@ public class QueryInsightsRecordingIT extends PPLIntegTestCase {
 
   private static void indexWithDocs(String index) throws Exception {
     QueryInsightsRecords.indexWithDocs(client(), index);
+  }
+
+  /** Submits {@code query} as an async job, which answers RUNNING if it runs past {@code wait}. */
+  private static JSONObject submitAsync(String query, String wait) throws IOException {
+    return new JSONObject(
+        AsyncPPLTestHelpers.postPpl(
+            client(),
+            new JSONObject().put("query", query).put("wait_for_completion_timeout", wait)));
+  }
+
+  private static boolean isRunning(JSONObject job) {
+    String status = job.getString("status");
+    return "RUNNING".equals(status) || "PENDING".equals(status);
+  }
+
+  /** Reads every document of {@code index} in one serial scan. */
+  private static String streamstatsOn(String index) {
+    return "source="
+        + index
+        + " | streamstats count() as running_count | stats max(running_count) as total";
+  }
+
+  /** How many searches have queried {@code index}, which has one shard. */
+  private static long searchesOn(String index) throws IOException {
+    Response response = client().performRequest(new Request("GET", "/" + index + "/_stats/search"));
+    return new JSONObject(getResponseBody(response, true))
+        .getJSONObject("indices")
+        .getJSONObject(index)
+        .getJSONObject("total")
+        .getJSONObject("search")
+        .getLong("query_total");
   }
 
   /** Runs a recorded query and waits for its record, so everything sent before it has arrived. */

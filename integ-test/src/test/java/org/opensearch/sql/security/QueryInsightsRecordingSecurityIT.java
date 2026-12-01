@@ -5,6 +5,7 @@
 
 package org.opensearch.sql.security;
 
+import static org.opensearch.sql.legacy.TestUtils.getResponseBody;
 import static org.opensearch.sql.util.QueryInsightsRecords.awaitRecord;
 import static org.opensearch.sql.util.QueryInsightsRecords.pplRecordFor;
 import static org.opensearch.sql.util.QueryInsightsRecords.stringsOf;
@@ -12,9 +13,11 @@ import static org.opensearch.sql.util.QueryInsightsRecords.topQueries;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
+import org.opensearch.client.Request;
 import org.opensearch.client.RequestOptions;
 import org.opensearch.client.ResponseException;
 import org.opensearch.sql.util.ClusterPlugins;
@@ -44,7 +47,12 @@ public class QueryInsightsRecordingSecurityIT extends SecurityTestBase {
 
   private static final String BOB = "qi_sec_bob";
 
+  /** Like {@link #PPL_ONLY_USER}, and can also poll the async queries they submit. */
+  private static final String ASYNC_USER = "qi_sec_dave";
+
   private static final String TOP_QUERIES_ACTION = "cluster:admin/opensearch/insights/top_queries";
+  private static final String ASYNC_RESULT_ACTION =
+      "cluster:admin/opensearch/ql/async_query/result";
   private static final String FILTER_BY_MODE = "search.insights.top_queries.filter_by_mode";
 
   private static final long CLASS_START_MILLIS = System.currentTimeMillis();
@@ -60,11 +68,17 @@ public class QueryInsightsRecordingSecurityIT extends SecurityTestBase {
     QueryInsightsRecords.assertSupportsPpl(client());
     QueryInsightsRecords.enableRecording(client());
     if (!usersCreated) {
-      for (String user : List.of(PPL_ONLY_USER, ALICE, BOB)) {
+      for (String user : List.of(PPL_ONLY_USER, ALICE, BOB, ASYNC_USER)) {
         QueryInsightsRecords.indexWithDocs(client(), user);
       }
       createRoleWithIndexAccess(roleOf(PPL_ONLY_USER), "qi_sec_*");
       createUser(PPL_ONLY_USER, roleOf(PPL_ONLY_USER));
+      createRoleWithPermissions(
+          roleOf(ASYNC_USER),
+          "qi_sec_*",
+          new String[] {"cluster:admin/opensearch/ppl", ASYNC_RESULT_ACTION},
+          PPL_INDEX_PERMISSIONS);
+      createUser(ASYNC_USER, roleOf(ASYNC_USER));
       for (String user : List.of(ALICE, BOB)) {
         createRoleWithPermissions(
             roleOf(user),
@@ -89,6 +103,35 @@ public class QueryInsightsRecordingSecurityIT extends SecurityTestBase {
     assertTrue(
         "record must carry the user's roles, was " + roles,
         stringsOf(roles).contains(roleOf(PPL_ONLY_USER)));
+  }
+
+  @Test
+  public void asyncQueryRecordCarriesTheIdentityOfTheUserWhoSubmittedIt() throws Exception {
+    Request submit = new Request("POST", "/_plugins/_ppl");
+    submit.setJsonEntity(
+        new JSONObject()
+            .put("query", "source=" + ASYNC_USER + " | where v > 1 | fields v")
+            .put("wait_for_completion_timeout", "0")
+            .toString());
+    submit.setOptions(asUser(ASYNC_USER));
+    JSONObject job = new JSONObject(getResponseBody(client().performRequest(submit), true));
+    assertEquals("RUNNING", job.getString("status"));
+    assertBusy(
+        () -> {
+          Request poll = new Request("GET", "/_plugins/_async_query/" + job.getString("id"));
+          poll.setOptions(asUser(ASYNC_USER));
+          JSONObject polled = new JSONObject(getResponseBody(client().performRequest(poll), true));
+          assertEquals("SUCCEEDED", polled.getString("status"));
+        },
+        60,
+        TimeUnit.SECONDS);
+
+    // Sent once the job ended, from its thread, after the request that carried the user answered.
+    JSONObject record = awaitRecordFor(ASYNC_USER);
+    assertEquals(ASYNC_USER, record.optString("username"));
+    assertTrue(
+        "record must carry the user's roles, was " + record.optJSONArray("user_roles"),
+        stringsOf(record.optJSONArray("user_roles")).contains(roleOf(ASYNC_USER)));
   }
 
   @Test

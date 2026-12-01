@@ -16,6 +16,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import org.apache.calcite.rel.RelNode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -272,7 +273,7 @@ public class TransportPPLQueryAction
     ActionListener<TransportPPLQueryResponse> clearingListener =
         wrapWithProfilingClear(tracedListener);
     // Notes on the task how the query ended, which its Query Insights record reads after it. Only
-    // the recorded route reads it, but it wraps every route here so that a failure thrown into the
+    // the recorded routes read it, but it wraps every route here so that a failure thrown into the
     // catch below still marks the task failed.
     clearingListener = queryInsights.recordCompletion(clearingListener, pplQueryTask);
 
@@ -325,15 +326,36 @@ public class TransportPPLQueryAction
             createAnalyzeResponseListener(transformedRequest, clearingListener),
             metadataSink);
       } else if (transformedRequest.shouldRunAsync()) {
-        // Async submission answers RUNNING and the query outlives this task, so the task's
-        // completion is not the query's end: a record stamped from it would carry near-zero
-        // latency and reference child searches that have not run yet. Left out of Top N until the
-        // job path reports for itself.
-        submitAsync(task, pplService, transformedRequest, clearingListener, metadataSink);
+        if (queryInsights.isEnabledFor(pplQueryTask)) {
+          // Recorded like a query on the execute route, except the submission can answer RUNNING
+          // and the task end while the job runs on. So the job's runner keeps the task's tracking
+          // open, and the record goes out once the job ends (see recordedJob).
+          trackEngineThreads(pplQueryTask);
+          queryInsights.runRecorded(
+              pplQueryTask,
+              clearingListener,
+              callerListener ->
+                  submitAsync(
+                      task,
+                      pplService,
+                      transformedRequest,
+                      callerListener,
+                      metadataSink,
+                      runner -> queryInsights.recordedJob(pplQueryTask, runner)));
+        } else {
+          submitAsync(
+              task,
+              pplService,
+              transformedRequest,
+              clearingListener,
+              metadataSink,
+              UnaryOperator.identity());
+        }
       } else if (queryInsights.isEnabledFor(pplQueryTask)) {
-        // Query Insights is set up only on this execute route: explain, analyze, and the analytics
-        // engine run no search, so stamping their child searches would orphan them under a parent
-        // that never reports, and reporting the query itself would put an empty record in Top N.
+        // Query Insights is set up only here and on the async route above: explain, analyze, and
+        // the analytics engine run no search, so stamping their child searches would orphan them
+        // under a parent that never reports, and reporting the query itself would put an empty
+        // record in Top N.
         trackEngineThreads(pplQueryTask);
         queryInsights.runRecorded(
             pplQueryTask,
@@ -354,26 +376,34 @@ public class TransportPPLQueryAction
     }
   }
 
+  /**
+   * Submits the query as an async job.
+   *
+   * @param recording wraps the job's runner when Query Insights records the query, otherwise the
+   *     identity
+   */
   private void submitAsync(
       Task task,
       PPLService pplService,
       PPLQueryRequest transformedRequest,
       ActionListener<TransportPPLQueryResponse> listener,
-      Consumer<QueryInsightsMetadata> metadataSink) {
+      Consumer<QueryInsightsMetadata> metadataSink,
+      UnaryOperator<QueryRunner> recording) {
     if (!(task instanceof CancellableTask cancellableTask)) {
       throw new IllegalArgumentException("Async PPL queries require a cancellable task");
     }
     Runnable cancelExecution = () -> cancellableTask.cancel("async PPL query cancelled");
     QueryProgressTracker progressTracker = QueryProgressTracker.attach(cancellableTask);
     QueryRunner runner =
-        new PPLQueryRunner(
-            pplService,
-            transformedRequest,
-            metadataSink,
-            Clock.systemUTC(),
-            cancelExecution,
-            () -> new QueryProgress(progressTracker.fractionDone()),
-            () -> progressTracker.partialRows().snapshot());
+        recording.apply(
+            new PPLQueryRunner(
+                pplService,
+                transformedRequest,
+                metadataSink,
+                Clock.systemUTC(),
+                cancelExecution,
+                () -> new QueryProgress(progressTracker.fractionDone()),
+                () -> progressTracker.partialRows().snapshot()));
     ThreadContext threadContext = clientRef.threadPool().getThreadContext();
     ActionListener<TransportPPLQueryResponse> ctxListener =
         ContextPreservingActionListener.wrapPreservingContext(listener, threadContext);
