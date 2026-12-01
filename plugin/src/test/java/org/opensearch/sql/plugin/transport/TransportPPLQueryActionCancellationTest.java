@@ -22,6 +22,7 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
@@ -79,7 +80,8 @@ public class TransportPPLQueryActionCancellationTest {
             PPLService.class,
             PPLQueryRequest.class,
             ActionListener.class,
-            Consumer.class);
+            Consumer.class,
+            UnaryOperator.class);
     submitAsync.setAccessible(true);
   }
 
@@ -155,7 +157,13 @@ public class TransportPPLQueryActionCancellationTest {
     PPLQueryRequest request =
         new PPLQueryRequest("source=test", new JSONObject(), "/_plugins/_ppl", "jdbc");
     submitAsync.invoke(
-        action, task, pplService, request, listener, PPLService.NO_QUERY_INSIGHTS_SINK);
+        action,
+        task,
+        pplService,
+        request,
+        listener,
+        PPLService.NO_QUERY_INSIGHTS_SINK,
+        UnaryOperator.identity());
   }
 
   private void setField(String name, Object value) throws Exception {

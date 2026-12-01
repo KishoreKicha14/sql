@@ -18,6 +18,8 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -41,6 +44,7 @@ import org.opensearch.common.inject.Injector;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.NotifyOnceListener;
@@ -51,6 +55,12 @@ import org.opensearch.sql.executor.ExecutionEngine.QueryResponse;
 import org.opensearch.sql.executor.ExecutionEngine.Schema;
 import org.opensearch.sql.executor.ThreadResourceAccounting;
 import org.opensearch.sql.executor.pagination.Cursor;
+import org.opensearch.sql.job.InMemoryQueryJobStore;
+import org.opensearch.sql.job.OpenSearchQueryJobService;
+import org.opensearch.sql.job.Principal;
+import org.opensearch.sql.job.QueryJobId;
+import org.opensearch.sql.job.QueryJobService;
+import org.opensearch.sql.job.SecurityAdapter;
 import org.opensearch.sql.legacy.metrics.BasicCounter;
 import org.opensearch.sql.legacy.metrics.MetricName;
 import org.opensearch.sql.legacy.metrics.Metrics;
@@ -72,7 +82,8 @@ import org.opensearch.transport.client.node.NodeClient;
  * Drives {@link TransportPPLQueryAction#doExecute} with only the engine stubbed, to pin what
  * reaches Query Insights: the record and each of its fields, the parent marker the child searches
  * see, and that the marker stays off the caller's thread and callback. Core's task resource
- * tracking is real, so the record's CPU, memory and timing come through the same path as on a node.
+ * tracking is real, so the record's CPU, memory and timing come through the same path as on a node,
+ * and so is the job service an async submission runs on.
  */
 public class TransportPPLQueryActionQueryInsightsTest {
 
@@ -110,6 +121,7 @@ public class TransportPPLQueryActionQueryInsightsTest {
   private final AtomicReference<String> headerSeenByEngine = new AtomicReference<>("unset");
 
   private TaskResourceTrackingService tracking;
+  private QueryJobService jobs;
   private TransportPPLQueryAction action;
 
   @Before
@@ -144,6 +156,12 @@ public class TransportPPLQueryActionQueryInsightsTest {
     Injector injector = mock(Injector.class);
     when(injector.getInstance(PPLService.class)).thenReturn(pplService);
 
+    // An async submission formats its RUNNING response on the generic pool.
+    when(threadPool.generic()).thenReturn(OpenSearchExecutors.newDirectExecutorService());
+    jobs =
+        new OpenSearchQueryJobService(
+            new InMemoryQueryJobStore(), clusterService, Clock.systemUTC(), null);
+
     // Skips the constructor, which builds the plugin's Guice graph; doExecute reads only these.
     action = mock(TransportPPLQueryAction.class, CALLS_REAL_METHODS);
     setField("pplEnabled", (Supplier<Boolean>) () -> true);
@@ -154,6 +172,8 @@ public class TransportPPLQueryActionQueryInsightsTest {
         "queryInsights",
         new PPLQueryInsightsCoordinator(clusterService, transportService, threadPool));
     setField("taskResourceTrackingService", tracking);
+    setField("queryJobService", jobs);
+    setField("securityAdapter", SecurityAdapter.ALWAYS_UNSECURED);
 
     registerMetricIfAbsent(MetricName.PPL_REQ_TOTAL);
     registerMetricIfAbsent(MetricName.PPL_REQ_COUNT_TOTAL);
@@ -327,6 +347,122 @@ public class TransportPPLQueryActionQueryInsightsTest {
     assertTrue("a nested query must not report", reports.isEmpty());
   }
 
+  @Test
+  public void asyncQueryThatEndsWithinItsWaitIsReported() throws Exception {
+    recording(true);
+    engine(
+        (listener, queryTask) -> {
+          CpuBurner.burn();
+          listener.onResponse(emptyResponse());
+        });
+
+    executeAsync(Duration.ofSeconds(30));
+
+    assertTrue("no record sent", reported.await(10, TimeUnit.SECONDS));
+    assertFalse("answered with its rows", isRunning(outcome.get(10, TimeUnit.SECONDS)));
+    Record record = onlyRecord();
+    assertEquals(QUERY, record.queryText());
+    assertEquals(MARKER, record.parentMarker());
+    assertEquals(MARKER, headerSeenByEngine.get());
+    assertTrue("engine CPU", record.cpuNanos() > 0);
+    assertEquals(USER_INFO, record.userInfo());
+    assertFalse(record.failed());
+  }
+
+  @Test
+  public void asyncQueryStillRunningWhenItAnswersIsReportedWhenItsJobEnds() throws Exception {
+    recording(true);
+    // The query starts only after the submission answered RUNNING and its task unregistered.
+    CountDownLatch start = holdTheWorker();
+    AtomicLong endedAtNanos = new AtomicLong();
+    engine(
+        (listener, queryTask) -> {
+          CpuBurner.burn();
+          endedAtNanos.set(System.nanoTime());
+          listener.onResponse(emptyResponse());
+        });
+
+    PPLQueryTask task = executeAsync(Duration.ZERO);
+
+    assertTrue(isRunning(outcome.get(10, TimeUnit.SECONDS)));
+    assertFalse("record sent before the job ended", reported.await(200, TimeUnit.MILLISECONDS));
+    start.countDown();
+
+    assertTrue("no record sent", reported.await(10, TimeUnit.SECONDS));
+    Record record = onlyRecord();
+    assertEquals(QUERY, record.queryText());
+    assertEquals("the job's searches still carry the marker", MARKER, headerSeenByEngine.get());
+    assertEquals(MARKER, record.parentMarker());
+    assertNull("marker leaked into the caller's callback", headerSeenByCaller.get());
+    assertTrue("CPU the job used after its task unregistered", record.cpuNanos() > 0);
+    assertTrue(record.memoryBytes() > 0);
+    assertEquals("captured before the answer", USER_INFO, record.userInfo());
+    long endedAtMillis = (endedAtNanos.get() - task.getStartTimeNanos()) / 1_000_000L;
+    assertTrue(
+        "latency "
+            + record.latencyMillis()
+            + "ms ends before the job did, at "
+            + endedAtMillis
+            + "ms",
+        record.latencyMillis() >= endedAtMillis);
+    assertFalse(record.failed());
+  }
+
+  @Test
+  public void asyncJobThatFailsAfterItAnsweredIsReportedAsFailed() throws Exception {
+    recording(true);
+    CountDownLatch start = holdTheWorker();
+    engine(
+        (listener, queryTask) -> {
+          CpuBurner.burn();
+          listener.onFailure(new IllegalStateException("boom"));
+        });
+
+    executeAsync(Duration.ZERO);
+    assertTrue(isRunning(outcome.get(10, TimeUnit.SECONDS)));
+    start.countDown();
+
+    assertTrue("no record sent", reported.await(10, TimeUnit.SECONDS));
+    Record record = onlyRecord();
+    assertTrue("the response was RUNNING, but the job failed", record.failed());
+    assertTrue("engine CPU", record.cpuNanos() > 0);
+  }
+
+  @Test
+  public void cancelledAsyncJobIsReportedAsFailed() throws Exception {
+    recording(true);
+    CountDownLatch start = holdTheWorker();
+    engine((listener, queryTask) -> listener.onResponse(emptyResponse()));
+
+    PPLQueryTask task = executeAsync(Duration.ZERO);
+    Object running = outcome.get(10, TimeUnit.SECONDS);
+    assertTrue(isRunning(running));
+    jobs.cancel(QueryJobId.parse(idOf(running)), Principal.UNSECURED);
+
+    assertTrue("no record sent", reported.await(10, TimeUnit.SECONDS));
+    assertTrue("the record has no field for a cancellation", onlyRecord().failed());
+    assertTrue("the job's cancel reaches the query's task", task.isCancelled());
+    start.countDown();
+  }
+
+  @Test
+  public void unrecordedAsyncJobDoesNotHoldItsTask() throws Exception {
+    recording(false);
+    CountDownLatch start = holdTheWorker();
+    engine((listener, queryTask) -> listener.onResponse(emptyResponse()));
+
+    PPLQueryTask task = executeAsync(Duration.ZERO);
+    assertTrue(isRunning(outcome.get(10, TimeUnit.SECONDS)));
+    assertFalse(
+        "core still tracks the task of a job Query Insights does not record",
+        tracking.getResourceAwareTasks().containsKey(task.getId()));
+    start.countDown();
+    awaitEngine();
+
+    assertTrue("record sent with recording off", reports.isEmpty());
+    assertNull("marker stamped with recording off", headerSeenByEngine.get());
+  }
+
   /** What the engine does with a parsed query, on its worker thread, inside the query's scope. */
   private interface Engine {
     void run(ResponseListener<QueryResponse> listener, CancellableTask queryTask) throws Exception;
@@ -360,11 +496,27 @@ public class TransportPPLQueryActionQueryInsightsTest {
         .execute(any(), any(), any(), any());
   }
 
-  /** Runs the query the way TransportAction.execute does: register, execute, unregister. */
   private PPLQueryTask execute() {
-    TransportPPLQueryRequest request =
-        new TransportPPLQueryRequest(
-            new PPLQueryRequest(QUERY, new JSONObject().put("query", QUERY), "/_plugins/_ppl", ""));
+    return execute(pplRequest());
+  }
+
+  /**
+   * Submits the query as an async job, which answers with its rows if it ends within {@code wait}
+   * and RUNNING otherwise.
+   */
+  private PPLQueryTask executeAsync(Duration wait) {
+    PPLQueryRequest request = pplRequest();
+    request.waitForCompletionTimeout(wait);
+    return execute(request);
+  }
+
+  private static PPLQueryRequest pplRequest() {
+    return new PPLQueryRequest(QUERY, new JSONObject().put("query", QUERY), "/_plugins/_ppl", "");
+  }
+
+  /** Runs the query the way TransportAction.execute does: register, execute, unregister. */
+  private PPLQueryTask execute(PPLQueryRequest pplRequest) {
+    TransportPPLQueryRequest request = new TransportPPLQueryRequest(pplRequest);
     PPLQueryTask task =
         request.createTask(
             TASK_ID, "transport", PPLQueryAction.NAME, TaskId.EMPTY_TASK_ID, Map.of());
@@ -422,6 +574,36 @@ public class TransportPPLQueryActionQueryInsightsTest {
   private void awaitEngine() throws InterruptedException {
     worker.shutdown();
     assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+  }
+
+  /**
+   * Keeps the engine's worker busy until the returned latch opens, so a query handed to it waits in
+   * its queue, where no scope holds the query's task.
+   */
+  private CountDownLatch holdTheWorker() {
+    CountDownLatch release = new CountDownLatch(1);
+    worker.execute(
+        () -> {
+          try {
+            release.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        });
+    return release;
+  }
+
+  private static boolean isRunning(Object response) {
+    return "RUNNING".equals(bodyOf(response).optString("status"));
+  }
+
+  private static String idOf(Object response) {
+    return bodyOf(response).getString("id");
+  }
+
+  private static JSONObject bodyOf(Object response) {
+    assertTrue("not a response: " + response, response instanceof TransportPPLQueryResponse);
+    return new JSONObject(((TransportPPLQueryResponse) response).getResult());
   }
 
   /** A record's fields, in the order {@link QueryInsightsReporter} writes them. */

@@ -53,7 +53,8 @@ public class PPLQueryTask extends CancellableTask implements ThreadResourceAccou
 
   /**
    * Core's tracking service, which the engine's thread scopes report to; null (scopes are no-ops)
-   * on every route but execute: explain, analyze, async submission and the analytics engine.
+   * on every route but execute and an async submission Query Insights records: explain, analyze, an
+   * unrecorded async submission and the analytics engine.
    */
   private volatile TaskResourceTrackingService resourceTracking;
 
